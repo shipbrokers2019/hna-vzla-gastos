@@ -142,12 +142,15 @@ function loadSettings() {
     }
 }
 
-function saveSettings(partial) {
+function saveSettings(partial, { skipCloud = false } = {}) {
     const current = loadSettings();
     const next = { ...current, ...partial };
     try {
         localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
     } catch { /* ignore quota */ }
+    if (!skipCloud && window.HnaCloud && window.HnaCloud.isReady()) {
+        window.HnaCloud.pushSettings(next).catch((err) => console.warn("Cloud settings sync:", err));
+    }
 }
 
 // --- IndexedDB ---
@@ -180,20 +183,40 @@ function getAll(storeName) {
     });
 }
 
-function putItem(storeName, item) {
+function putItem(storeName, item, { skipCloud = false } = {}) {
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, "readwrite");
         tx.objectStore(storeName).put(item);
-        tx.oncomplete = () => resolve();
+        tx.oncomplete = () => {
+            if (!skipCloud && window.HnaCloud && window.HnaCloud.isReady()) {
+                const syncPromise = storeName === "movimientos"
+                    ? window.HnaCloud.pushMovimiento(item)
+                    : window.HnaCloud.pushHito(item);
+                syncPromise.catch((err) => {
+                    console.warn(`Cloud sync (${storeName}) error:`, err);
+                    showToast("Guardado en local (pendiente de sincronizar)");
+                });
+            }
+            resolve();
+        };
         tx.onerror = () => reject(tx.error);
     });
 }
 
-function deleteItem(storeName, id) {
+function deleteItem(storeName, id, { skipCloud = false } = {}) {
+    const existingHito = storeName === "hitos" ? hitos.find((h) => h.id === id) : null;
     return new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, "readwrite");
         tx.objectStore(storeName).delete(id);
-        tx.oncomplete = () => resolve();
+        tx.oncomplete = () => {
+            if (!skipCloud && window.HnaCloud && window.HnaCloud.isReady()) {
+                const syncPromise = storeName === "movimientos"
+                    ? window.HnaCloud.removeMovimiento(id)
+                    : window.HnaCloud.removeHito(id, existingHito);
+                syncPromise.catch((err) => console.warn(`Cloud delete (${storeName}) error:`, err));
+            }
+            resolve();
+        };
         tx.onerror = () => reject(tx.error);
     });
 }
@@ -1571,16 +1594,147 @@ function exportJSON() {
     showToast("Respaldo JSON exportado");
 }
 
+function parseHtmlReportToBackup(htmlText) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(htmlText, "text/html");
+    const attScript = doc.getElementById("attachmentsData");
+    const attachments = attScript ? JSON.parse(attScript.textContent || "[]") : [];
+
+    const revMap = (obj) => {
+        const out = {};
+        Object.entries(obj).forEach(([k, v]) => {
+            out[v.toLowerCase()] = k;
+            out[k.toLowerCase()] = k;
+        });
+        return out;
+    };
+    const revCat = revMap(CAT_LABELS);
+    const revFrente = revMap(FRENTE_LABELS);
+    const revMetodo = revMap(METODO_LABELS);
+    const parseMoneyVal = (s) => Number(String(s || "").replace(/[^0-9.\-]/g, "")) || 0;
+
+    const tbodies = doc.querySelectorAll("tbody");
+    const parsedMovs = [];
+    const parsedHitos = [];
+
+    if (tbodies[0]) {
+        tbodies[0].querySelectorAll("tr").forEach((tr) => {
+            const tds = tr.querySelectorAll("td");
+            if (tds.length < 6) return;
+            const idEl = tds[0].querySelector("small");
+            const id = idEl ? idEl.textContent.trim() : "";
+            if (!id) return;
+            const fecha = (tds[0].childNodes[0]?.textContent || "").trim();
+            const tipo = (tds[1].querySelector("strong")?.textContent || "GASTO_OPEX").trim();
+            const catTxt = (tds[1].querySelector("small")?.textContent || "").trim();
+            const categoria = revCat[catTxt.toLowerCase()] || catTxt || "PROY_OP";
+
+            let contraparte = (tds[2].childNodes[0]?.textContent || "").trim();
+            if (contraparte === "—") contraparte = "";
+            let referencia = "";
+            let nota = "";
+            tds[2].querySelectorAll("small").forEach((sm) => {
+                const t = sm.textContent.trim();
+                if (sm.classList.contains("mono") && t.startsWith("Ref:")) {
+                    referencia = t.replace(/^Ref:\s*/, "").trim();
+                } else if (t) {
+                    nota = nota ? `${nota}\n${t}` : t;
+                }
+            });
+
+            const metodoTxt = tds[3].textContent.trim();
+            const metodoPago = revMetodo[metodoTxt.toLowerCase()] || "EFECTIVO_USD";
+            const montoUsd = parseMoneyVal(tds[4].querySelector("strong")?.textContent);
+            const vesSm = tds[4].querySelector("small");
+            let moneda = "USD";
+            let monto = montoUsd;
+            let tasa = 1;
+            if (vesSm && vesSm.textContent.toUpperCase().includes("VES")) {
+                moneda = "VES";
+                monto = parseMoneyVal(vesSm.textContent);
+                tasa = montoUsd > 0 ? Number((monto / montoUsd).toFixed(2)) : 45;
+            }
+
+            const estadoSoporte = (tds[5].querySelector(".pill")?.textContent || "CON_SOPORTE").trim();
+            const attBtn = tds[5].querySelector("[data-att]");
+            const att = attBtn ? attachments[Number(attBtn.getAttribute("data-att"))] : null;
+
+            parsedMovs.push({
+                id,
+                fecha,
+                tipo,
+                codigoCc: "INST-VZLA",
+                categoria,
+                moneda,
+                monto,
+                tasa,
+                montoUsd,
+                contraparte,
+                estadoSoporte,
+                metodoPago,
+                referencia,
+                nota,
+                fotoSoporte: att?.dataUrl || null,
+                soporteNombre: att?.name || null,
+                soporteTipo: att?.type || null,
+                soporteSizeKb: att?.sizeKb || 0
+            });
+        });
+    }
+
+    if (tbodies[1]) {
+        let counter = 0;
+        tbodies[1].querySelectorAll("tr").forEach((tr) => {
+            const tds = tr.querySelectorAll("td");
+            if (tds.length < 5) return;
+            const fecha = tds[0].textContent.trim();
+            const frenteTxt = tds[1].textContent.trim();
+            const frente = revFrente[frenteTxt.toLowerCase()] || frenteTxt || "SISTEMAS_CONTROL";
+            const estado = tds[2].textContent.trim();
+            const noteEl = tds[3].querySelector(".note-box");
+            const nota = noteEl ? noteEl.textContent.trim() : "";
+            const paso = (tds[3].childNodes[0]?.textContent || "").trim();
+            const adjuntos = [];
+            tds[4].querySelectorAll("[data-att]").forEach((btn) => {
+                const idx = Number(btn.getAttribute("data-att"));
+                const att = attachments[idx];
+                if (att && att.dataUrl) {
+                    adjuntos.push({
+                        id: `DOC-REC-${Date.now()}-${idx}`,
+                        name: att.name || "documento",
+                        type: att.type || "application/octet-stream",
+                        sizeKb: att.sizeKb || 0,
+                        dataUrl: att.dataUrl
+                    });
+                }
+            });
+            counter += 1;
+            parsedHitos.push({
+                id: `HITO-REC-${Date.now()}-${counter}`,
+                fecha,
+                frente,
+                estado,
+                paso,
+                nota,
+                adjuntos
+            });
+        });
+    }
+
+    return { movimientos: parsedMovs, hitos: parsedHitos };
+}
+
 async function importJSONFile(file) {
     if (!file) return;
     try {
         const text = await file.text();
-        const data = JSON.parse(text);
+        const isHtml = file.name.toLowerCase().endsWith(".html") || text.trim().startsWith("<!DOCTYPE html") || text.trim().startsWith("<html");
+        const data = isHtml ? parseHtmlReportToBackup(text) : JSON.parse(text);
         if (!Array.isArray(data.movimientos) || !Array.isArray(data.hitos)) {
             throw new Error("El archivo no tiene el formato de respaldo HNA.");
         }
         const ok = confirm(
-            `Se restaurarán ${data.movimientos.length} movimientos y ${data.hitos.length} hitos, reemplazando los datos actuales en este dispositivo. ¿Continuar?`
+            `Se restaurarán ${data.movimientos.length} movimientos y ${data.hitos.length} hitos, reemplazando los datos actuales. ¿Continuar?`
         );
         if (!ok) return;
 
@@ -1588,7 +1742,7 @@ async function importJSONFile(file) {
         await clearAndPutAll("hitos", data.hitos);
 
         if (data.settings) {
-            saveSettings(data.settings);
+            saveSettings(data.settings, { skipCloud: true });
             document.getElementById("umbralInput").value = loadSettings().umbral;
             document.getElementById("tasa").value = loadSettings().tasa;
         }
@@ -1598,7 +1752,14 @@ async function importJSONFile(file) {
         cancelEditMov();
         cancelEditHito();
         renderAll();
-        showToast("Respaldo importado correctamente");
+
+        if (window.HnaCloud && window.HnaCloud.isReady()) {
+            showToast("Respaldo restaurado · sincronizando con la nube...");
+            await window.HnaCloud.replaceAllInCloud(movimientos, hitos, loadSettings());
+            showToast("Respaldo restaurado y sincronizado en la nube");
+        } else {
+            showToast("Respaldo importado correctamente");
+        }
     } catch (err) {
         alert(`Error al importar respaldo: ${err.message}`);
     }
@@ -1622,19 +1783,150 @@ function exportCSV() {
     showToast("Archivo CSV exportado");
 }
 
-// --- Network Status ---
+// --- Network & Cloud Status ---
+let cloudStatusState = "signed_out";
+
 function updateNetworkBadge() {
     const badge = document.getElementById("networkStatus");
     if (!badge) return;
     const online = navigator.onLine;
-    badge.textContent = online ? "En línea · Local" : "Modo offline";
+    if (cloudStatusState === "synced") {
+        badge.textContent = online ? "Nube sincronizada" : "Offline · Nube en cola";
+    } else if (cloudStatusState === "syncing" || cloudStatusState === "connecting") {
+        badge.textContent = "Sincronizando...";
+    } else {
+        badge.textContent = online ? "En línea · Local" : "Modo offline";
+    }
     badge.classList.toggle("offline", !online);
+}
+
+function renderPartnerEmails(emails) {
+    const listEl = document.getElementById("partnerEmailsList");
+    if (!listEl) return;
+    if (!emails || !emails.length) {
+        listEl.innerHTML = `<span class="field-hint">Aún no hay socios agregados (solo tú tienes acceso).</span>`;
+        return;
+    }
+    listEl.innerHTML = emails.map((email) => `
+        <span class="doc-chip">
+            <span class="doc-chip-name">${escapeHtml(email)}</span>
+            <button type="button" data-remove-partner="${escapeHtml(email)}" class="doc-chip-remove btn-remove-partner" aria-label="Quitar socio">✕</button>
+        </span>
+    `).join("");
+}
+
+function handleCloudAuthUpdate(info) {
+    cloudStatusState = info.status || "signed_out";
+    updateNetworkBadge();
+
+    const btnIn = document.getElementById("btnCloudSignIn");
+    const pill = document.getElementById("cloudUserPill");
+    const emailEl = document.getElementById("cloudUserEmail");
+    const banner = document.getElementById("cloudBanner");
+    const bannerText = document.getElementById("cloudBannerText");
+    const accessSec = document.getElementById("cloudAccessSection");
+
+    if (info.user) {
+        btnIn?.classList.add("hidden");
+        pill?.classList.remove("hidden");
+        pill?.classList.toggle("warn", !info.authorized);
+        if (emailEl) {
+            emailEl.textContent = info.authorized ? `☁️ ${info.user.email}` : `⚠️ ${info.user.email}`;
+            emailEl.title = info.user.email || "";
+        }
+    } else {
+        btnIn?.classList.remove("hidden");
+        pill?.classList.add("hidden");
+    }
+
+    if (info.status === "unauthorized" || info.status === "error") {
+        if (bannerText) bannerText.textContent = info.message || "Error de acceso a la nube.";
+        banner?.classList.remove("hidden");
+    } else {
+        banner?.classList.add("hidden");
+    }
+
+    if (accessSec) {
+        accessSec.classList.toggle("hidden", !(info.authorized && info.isOwner));
+        if (info.authorized && info.isOwner) {
+            renderPartnerEmails(info.allowedEmails || []);
+        }
+    }
+
+    if (info.message && (info.status === "synced" || info.status === "syncing")) {
+        showToast(info.message);
+    }
+}
+
+function connectCloudSync() {
+    if (!window.HnaCloud || window.__hnaCloudConnected) return;
+    window.__hnaCloudConnected = true;
+    window.HnaCloud.init({
+        onAuthUpdate: handleCloudAuthUpdate,
+        getLocalMovimientos: () => movimientos,
+        getLocalHitos: () => hitos,
+        getLocalSettings: () => loadSettings(),
+        onRemoteMovimientos: async (remoteList) => {
+            movimientos = sortByFechaDesc(remoteList);
+            await clearAndPutAll("movimientos", movimientos);
+            renderAll();
+        },
+        onRemoteHitos: async (remoteList) => {
+            hitos = sortByFechaDesc(remoteList);
+            await clearAndPutAll("hitos", hitos);
+            renderHitos();
+        },
+        onRemoteSettings: (remoteSettings) => {
+            saveSettings(
+                { umbral: remoteSettings.umbral, tasa: remoteSettings.tasa },
+                { skipCloud: true }
+            );
+            const uEl = document.getElementById("umbralInput");
+            const tEl = document.getElementById("tasa");
+            if (uEl && document.activeElement !== uEl) uEl.value = loadSettings().umbral;
+            if (tEl && document.activeElement !== tEl) tEl.value = loadSettings().tasa;
+        }
+    });
 }
 
 // --- Event Binding ---
 function bindEvents() {
     document.querySelectorAll("[data-tab]").forEach((btn) => {
         btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
+    });
+
+    document.getElementById("btnCloudSignIn")?.addEventListener("click", async () => {
+        if (!window.HnaCloud) {
+            showToast("Cargando módulo de nube...");
+            return;
+        }
+        try {
+            await window.HnaCloud.signIn();
+        } catch (err) {
+            alert(err?.message || "No se pudo iniciar sesión con Google.");
+        }
+    });
+
+    document.getElementById("btnCloudSignOut")?.addEventListener("click", async () => {
+        if (!window.HnaCloud) return;
+        await window.HnaCloud.signOut();
+        showToast("Sesión de nube cerrada (modo local)");
+    });
+
+    document.getElementById("btnAddPartner")?.addEventListener("click", async () => {
+        const input = document.getElementById("partnerEmailInput");
+        const email = (input?.value || "").trim().toLowerCase();
+        if (!email || !email.includes("@")) {
+            showToast("Escribe un correo de Google válido");
+            return;
+        }
+        try {
+            const current = window.HnaCloud.getAllowedEmails();
+            await window.HnaCloud.updateAllowedEmails([...current, email]);
+            input.value = "";
+        } catch (err) {
+            alert(err?.message || "Error al autorizar correo.");
+        }
     });
 
     document.getElementById("umbralInput").addEventListener("change", (e) => {
@@ -1945,6 +2237,15 @@ function bindEvents() {
             const dId = remPendingDoc.getAttribute("data-remove-pending-doc");
             pendingHitoDocs = pendingHitoDocs.filter((d) => d.id !== dId);
             renderPendingHitoDocs();
+            return;
+        }
+
+        const remPartner = e.target.closest(".btn-remove-partner");
+        if (remPartner && window.HnaCloud) {
+            const email = remPartner.getAttribute("data-remove-partner");
+            if (!confirm(`¿Quitar el acceso en la nube a ${email}?`)) return;
+            const next = window.HnaCloud.getAllowedEmails().filter((x) => x !== email);
+            window.HnaCloud.updateAllowedEmails(next).catch((err) => alert(err?.message || "Error"));
         }
     });
 
@@ -2069,6 +2370,16 @@ function bindEvents() {
     }
 
     renderAll();
+
+    if (navigator.storage && navigator.storage.persist) {
+        navigator.storage.persist().catch(() => {});
+    }
+
+    if (window.HnaCloud) {
+        connectCloudSync();
+    } else {
+        window.addEventListener("hna-cloud-ready", connectCloudSync, { once: true });
+    }
 
     if ("serviceWorker" in navigator) {
         window.addEventListener("load", () => {

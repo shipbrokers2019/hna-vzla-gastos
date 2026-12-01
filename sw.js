@@ -1,8 +1,9 @@
-const CACHE_NAME = 'hna-vzla-gastos-v12';
+const CACHE_NAME = 'hna-vzla-gastos-v13';
 const ASSETS_TO_CACHE = [
     './',
     './index.html',
     './styles.css',
+    './firebase-sync.js',
     './app.js',
     './manifest.json',
     './icon.svg'

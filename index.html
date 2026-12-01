@@ -27,13 +27,20 @@
                 <div>
                     <h1 class="brand-title">HNA Ingeniería VZ</h1>
                     <p class="brand-subtitle">
-                        <span>Control de Gastos y Avances · Lechería, Anzoátegui · <span class="mono">v12</span></span>
+                        <span>Control de Gastos y Avances · Lechería, Anzoátegui · <span class="mono">v13</span></span>
                         <span id="networkStatus" class="status-dot">En línea · Local</span>
                     </p>
                 </div>
             </div>
 
             <div class="header-actions">
+                <button id="btnCloudSignIn" type="button" class="btn btn-secondary btn-sm">
+                    ☁️ Conectar Nube
+                </button>
+                <div id="cloudUserPill" class="cloud-pill hidden">
+                    <span id="cloudUserEmail" class="cloud-pill-email"></span>
+                    <button id="btnCloudSignOut" type="button" class="btn btn-ghost btn-sm" style="padding:3px 8px;">Salir</button>
+                </div>
                 <label class="umbral-control" for="umbralInput">
                     <span>Umbral USD</span>
                     <input id="umbralInput" type="number" step="10" min="0" value="500" />
@@ -49,6 +56,10 @@
                 </button>
             </div>
         </header>
+
+        <div id="cloudBanner" class="cloud-banner hidden" role="alert">
+            <span id="cloudBannerText"></span>
+        </div>
 
         <nav class="desk-nav" aria-label="Navegación principal">
             <button id="tab-desk-hoy" type="button" data-tab="hoy" class="tab-desk active">
@@ -435,13 +446,23 @@
                     <span style="font-size:0.78rem; font-weight:700; color:var(--text-secondary);">Respaldo y Reportes</span>
                     <div class="btn-grid-2">
                         <button id="btnExportJSON" type="button" class="btn btn-secondary btn-sm">Exportar JSON</button>
-                        <button id="btnImportJSON" type="button" class="btn btn-secondary btn-sm">Importar JSON</button>
+                        <button id="btnImportJSON" type="button" class="btn btn-secondary btn-sm">Importar JSON / HTML</button>
                     </div>
                     <button id="btnExportCSV" type="button" class="btn btn-secondary btn-sm" style="width:100%;">Exportar CSV (Excel)</button>
                     <button id="btnOpenReport2" type="button" class="btn btn-amber-soft" style="width:100%; padding:9px;">
                         Abrir Reporte Ejecutivo
                     </button>
-                    <input id="importJsonInput" type="file" accept="application/json,.json" class="hidden" />
+                    <input id="importJsonInput" type="file" accept="application/json,.json,text/html,.html" class="hidden" />
+                </div>
+
+                <div id="cloudAccessSection" class="divider-section hidden">
+                    <span style="font-size:0.78rem; font-weight:700; color:var(--text-secondary);">Acceso de Socios (Nube)</span>
+                    <p class="field-hint" style="margin:0;">Agrega el correo Google de tu socio en Colombia para compartir los datos en tiempo real.</p>
+                    <div class="partner-row">
+                        <input id="partnerEmailInput" type="email" placeholder="socio@gmail.com" />
+                        <button id="btnAddPartner" type="button" class="btn btn-primary btn-sm">Autorizar</button>
+                    </div>
+                    <div id="partnerEmailsList" class="doc-chip-list"></div>
                 </div>
             </div>
 
@@ -561,6 +582,7 @@
     <!-- Toast de confirmación -->
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+    <script type="module" src="./firebase-sync.js"></script>
     <script src="./app.js"></script>
 </body>
 
